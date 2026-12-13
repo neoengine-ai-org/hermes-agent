@@ -685,6 +685,11 @@ def try_recover_primary_transport(
     already manage connection pools and retries server-side — if our
     retries through them are exhausted, one more rebuilt client won't help.
     """
+    # The existing api_max_retries=1 contract is a single attempt. A
+    # transport failure can follow a successful send, so rebuilding the
+    # client must not silently add a second attempt in that mode.
+    if max_retries <= 1:
+        return False
     if agent._fallback_activated:
         return False
 
