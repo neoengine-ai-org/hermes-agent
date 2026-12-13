@@ -43,6 +43,7 @@ import os
 import sys
 import threading
 import types
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Union
@@ -143,6 +144,9 @@ VALID_HOOKS: Set[str] = {
     "on_session_finalize",
     "on_session_reset",
     "subagent_stop",
+    # Synchronous conversation scopes. Unlike observer hooks, entry and
+    # cleanup errors fail the child; resources outlive a caller timeout.
+    "conversation_scope",
     # Gateway pre-dispatch hook. Fired once per incoming MessageEvent
     # after the internal-event guard but BEFORE auth/pairing and agent
     # dispatch. Plugins may return a dict to influence flow:
@@ -1407,6 +1411,48 @@ def invoke_hook(hook_name: str, **kwargs: Any) -> List[Any]:
     Returns a list of non-``None`` return values from plugin callbacks.
     """
     return get_plugin_manager().invoke_hook(hook_name, **kwargs)
+
+
+@contextmanager
+def conversation_scope(**kwargs: Any):
+    """Hold plugin resources until the actual conversation call exits.
+
+    Callbacks return synchronous context managers. Entry failures stop the
+    child before its conversation starts, and already-entered scopes unwind
+    in reverse order. Scope return values cannot suppress child failures.
+    This must run inside the worker thread, never its timeout wrapper.
+    """
+    callbacks = tuple(get_plugin_manager()._hooks.get("conversation_scope", ()))
+
+    def check_interrupted():
+        if getattr(kwargs.get("agent"), "_interrupt_requested", False):
+            raise InterruptedError("Conversation interrupted during plugin admission")
+
+    with ExitStack() as scopes:
+        for callback in callbacks:
+            check_interrupted()
+            scope = callback(**kwargs)
+            try:
+                enter = type(scope).__enter__
+                exit_scope = type(scope).__exit__
+            except AttributeError:
+                raise TypeError(
+                    "conversation_scope callbacks must return a synchronous context manager"
+                ) from None
+            enter(scope)
+
+            def release(*exc, scope=scope, exit_scope=exit_scope):
+                # Do not let a cleanup context suppress acquisition or child
+                # errors: either would incorrectly make a failed task succeed.
+                exit_scope(scope, *exc)
+
+            scopes.push(release)
+        # A caller can time out while a scope is waiting for capacity. Do
+        # not start conversation setup after that wait finally completes.
+        # With no registered scopes the existing execution path is unchanged.
+        if callbacks:
+            check_interrupted()
+        yield
 
 
 

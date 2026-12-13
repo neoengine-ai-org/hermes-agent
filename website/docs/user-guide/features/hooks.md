@@ -14,7 +14,9 @@ Hermes has three hook systems that run custom code at key lifecycle points:
 | **[Plugin hooks](#plugin-hooks)** | `ctx.register_hook()` in a [plugin](/docs/user-guide/features/plugins) | CLI + Gateway | Tool interception, metrics, guardrails |
 | **[Shell hooks](#shell-hooks)** | `hooks:` block in `~/.hermes/config.yaml` pointing at shell scripts | CLI + Gateway | Drop-in scripts for blocking, auto-formatting, context injection |
 
-All three systems are non-blocking — errors in any hook are caught and logged, never crashing the agent.
+Observer hooks catch and log callback errors. The Python-only
+[`conversation_scope`](#conversation_scope) hook instead fails the affected
+conversation when resource acquisition or cleanup fails.
 
 ## Gateway Event Hooks
 
@@ -366,8 +368,8 @@ def register(ctx):
 **General rules for all hooks:**
 
 - Callbacks receive **keyword arguments**. Always accept `**kwargs` for forward compatibility — new parameters may be added in future versions without breaking your plugin.
-- If a callback **crashes**, it's logged and skipped. Other hooks and the agent continue normally. A misbehaving plugin can never break the agent.
-- Two hooks' return values affect behavior: [`pre_tool_call`](#pre_tool_call) can **block** the tool, and [`pre_llm_call`](#pre_llm_call) can **inject context** into the LLM call. All other hooks are fire-and-forget observers.
+- Observer callback errors are logged and skipped. `conversation_scope` has the fail-closed lifetime contract described below.
+- Return values may change behavior: `pre_tool_call` can block a tool, `pre_llm_call` can inject context, transforms can replace output, and `conversation_scope` supplies a resource context manager.
 
 ### Quick reference
 
@@ -382,6 +384,7 @@ def register(ctx):
 | [`on_session_finalize`](#on_session_finalize) | CLI/gateway tears down an active session (flush, save, stats) | ignored |
 | [`on_session_reset`](#on_session_reset) | Gateway swaps in a fresh session key (e.g. `/new`, `/reset`) | ignored |
 | [`subagent_stop`](#subagent_stop) | A `delegate_task` child has exited | ignored |
+| [`conversation_scope`](#conversation_scope) | Around the actual `AIAgent.run_conversation` call, including direct and delegated calls | synchronous context manager |
 | [`pre_gateway_dispatch`](#pre_gateway_dispatch) | Gateway received a user message, before auth + dispatch | `{"action": "skip" \| "rewrite" \| "allow", ...}` to influence flow |
 | [`pre_approval_request`](#pre_approval_request) | Dangerous command needs user approval, before the prompt/notification is sent | ignored |
 | [`post_approval_response`](#post_approval_response) | User responded to an approval prompt (or it timed out) | ignored |
@@ -850,6 +853,48 @@ def register(ctx):
 :::info
 With heavy delegation (e.g. orchestrator roles × 5 leaves × nested depth), `subagent_stop` fires many times per turn. Keep your callback fast; push expensive work to a background queue.
 :::
+
+---
+
+### `conversation_scope`
+
+This Python-only hook holds resources for the actual `AIAgent.run_conversation`
+call. Register it with `ctx.register_hook("conversation_scope", callback)`.
+
+```python
+def callback(agent, user_message, system_message, conversation_history,
+             task_id, **kwargs):
+    return my_resource_scope(agent, task_id)
+```
+
+The callback must return a synchronous context manager. Return
+`contextlib.nullcontext()` when the plugin does not apply to this agent.
+Scopes enter in registration order before the conversation loop starts and
+exit in reverse order when that call returns or raises. Entry, callback and
+cleanup errors propagate; an invalid return value prevents the conversation
+from starting. A scope cannot suppress an acquisition or conversation error.
+With no registered scopes, execution is unchanged.
+
+Acquisition and cleanup run on the same calling thread. For delegated agents,
+this is the actual child worker. A parent timeout does not directly exit the
+scope while that conversation call remains active. Registered scopes check
+pending interrupts before acquisition and after all scopes enter, so a child
+cancelled during admission does not start the conversation loop. Plugins must
+also check cancellation during long acquisition steps and before side effects.
+
+Some transports run separate request threads that can outlive an interrupted
+conversation. Scope exit therefore proves the conversation call ended, not
+that a provider finished processing the request. Capacity plugins must verify
+provider idleness before admitting subsequent work. The hook itself does not
+retry the conversation; plugins remain responsible for choosing an appropriate
+existing retry policy when a request outcome may be uncertain.
+
+Plugins must make acquisition bounded and thread-safe, preserve agent and
+credential identity, and release only resources they acquired. A full-turn
+capacity lease must not be held by an agent that can delegate to children
+needing the same capacity; such agents should return `nullcontext()` unless
+the plugin implements a non-deadlocking resource protocol. Resource selection
+policy remains in the plugin. This hook is not a shell-hook event.
 
 ---
 
